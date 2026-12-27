@@ -1,19 +1,15 @@
 # BaatCheet Server
 
-Backend for the BaatCheet app (https://github.com/aesthetic-dhruv/baatcheet).
-The app already has its design/UI: dark Neon Glass (obsidian `#0D1516`,
-electric cyan `#00E5FF`, magenta `#FF2E93`, violet `#8B5CF6`, glassmorphism
-cards, 24px rounded bubbles/cards, pill avatars/buttons; screens
-`home_chat_list`, `inside_chat`, `customization_studio`). This repo is only
-the server behind it.
+Backend/API for the BaatCheet app (https://github.com/aesthetic-dhruv/baatcheet).
+This repo has no app design or UI; the app UI lives in the app repo.
 
 **Both logins are kept, as Raj asked:**
 
 - **Email OTP - live.** Codes are emailed over SMTP (env vars only).
 - **Phone OTP - ready but switched OFF.** Endpoints exist and return
-  `503 phone_otp_disabled`. Nothing is bought and no SMS is sent. When an
-  SMS provider is connected later, implement `send_sms_otp()` in
-  `server.py`, put its key in an env var, and set `SMS_OTP_ENABLED=true`.
+  `503 phone_otp_disabled`, even if `SMS_OTP_ENABLED` is changed. Nothing is
+  bought and no SMS is sent. Turning it on later needs an approved SMS provider
+  and a deliberate code change; a dashboard flag alone cannot enable it.
 
 Python standard library only - no dependencies, no build step.
 
@@ -36,7 +32,7 @@ never shows codes.
 | POST | `/auth/email-otp/send` `{email}` | email a 6-digit code (10 min, 60s resend cooldown) |
 | POST | `/auth/email-otp/verify` `{email, code, name?, phone?}` | verify; creates the account on first login; returns `token` |
 | POST | `/auth/phone-otp/send` `{phone}` | ready, disabled: `503 phone_otp_disabled` |
-| POST | `/auth/phone-otp/verify` `{phone, code, name?, email?}` | ready, disabled |
+| POST | `/auth/phone-otp/verify` `{phone, code, name?, email?}` | disabled: `503 phone_otp_disabled` |
 | POST | `/auth/otp/send` / `/auth/otp/verify` | same, with `channel: "email" \| "phone"` (app's OtpService shape) |
 | GET | `/me` | own profile (Bearer token) |
 | PUT | `/me` `{name?, phone?}` | update name/phone |
@@ -65,23 +61,37 @@ DEV_OTP_ECHO=false
 SMS_OTP_ENABLED=false
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
-SMTP_USER=you@example.com
+SMTP_USER=rajchauhantty@gmail.com
 SMTP_PASSWORD=<email app password, host env only>
-SMTP_FROM=you@example.com
+SMTP_FROM=rajchauhantty@gmail.com
 ```
 
-## Free hosting path (no cost to start)
+## Setup guide (Hinglish)
 
-1. **Render free web service** (`render.yaml` is included): New > Blueprint,
-   pick this repo. It runs `python3 server.py` on the free plan and gives
-   an `https://...onrender.com` URL for the app. Free tier sleeps when idle
-   (first request is slow) and its disk is temporary, so SQLite data can
-   reset on redeploy - fine for testing, not for public launch.
-2. Set the SMTP env vars above in Render's dashboard (never commit them).
-   A Gmail account with an App Password works for low volume at no cost.
-3. Point the app's `OtpService` at the Render URL.
+### Server muft me chalana
 
-**Cost warning - report before spending:** real SMS OTP always costs money
-per message (an SMS provider must be paid), and keeping accounts/messages
-permanently needs a persistent database/host beyond the free tier. Neither
-is bought or enabled here; both need Raj's go-ahead first.
+1. Render par **New > Blueprint** chuno aur is repo ko select karo. `render.yaml`
+   se free web service banegi; deploy ke baad `https://...onrender.com` URL milega.
+2. Free service kuch der use na hone par sleep hoti hai; pehli request dheemi ho
+   sakti hai. Free disk temporary hai, isliye redeploy ya restart par SQLite ka
+   data reset ho sakta hai. Isse permanent data store mat samjho.
+
+### Gmail se email OTP bhejna
+
+1. Gmail account me **2-Step Verification** chalu karo, phir **App Password**
+   banao.
+2. Render service ke **Environment** dashboard me `SMTP_HOST=smtp.gmail.com`,
+   `SMTP_PORT=587`, `SMTP_USER=rajchauhantty@gmail.com`,
+   `SMTP_FROM=rajchauhantty@gmail.com`, aur `SMTP_PASSWORD` me woh App Password
+   set karo. Password sirf dashboard me daalo—code, README, ya Git me kabhi nahi.
+3. Dashboard me `APP_ENV=production` aur `DEV_OTP_ECHO=false` bhi rakho.
+
+### App jodna aur kharcha
+
+App ki login settings me Render ka server URL daalo. Email chats is server ke
+alag chats hain; woh phone/Signal chats nahi hain. Is repo me UI nahi hai—app
+ka design aur screen app repo me hain.
+
+SMS OTP aur permanent database/host ke liye paisa lag sakta hai. Kuch kharidne
+ya paid service chalu karne se pehle Raj se poochho. Is repo me SMS OTP disabled
+hai; koi SMS service kharidi ya enable nahi ki gayi.

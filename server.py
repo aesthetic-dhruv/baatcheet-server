@@ -14,7 +14,8 @@ from urllib.parse import urlparse, parse_qs
 
 APP_ENV = os.environ.get("APP_ENV", "development")
 DEV_OTP_ECHO = os.environ.get("DEV_OTP_ECHO", "false").lower() == "true" and APP_ENV != "production"
-SMS_OTP_ENABLED = os.environ.get("SMS_OTP_ENABLED", "false").lower() == "true"
+# Phone OTP remains disabled until a paid SMS provider is implemented.
+SMS_OTP_ENABLED = False
 OTP_TTL = int(os.environ.get("OTP_TTL_SECONDS", "600"))       # 10 minutes
 OTP_MAX_ATTEMPTS = 5
 OTP_RESEND_COOLDOWN = 60                                     # seconds
@@ -64,10 +65,8 @@ def send_email_otp(email, code):
 def send_sms_otp(phone, code):
     """Phone OTP integration point - intentionally not connected yet.
 
-    When an SMS provider is chosen (paid), implement its HTTPS API call
-    here reading its key from os.environ (e.g. SMS_API_KEY), then set
-    SMS_OTP_ENABLED=true on the host. Until then phone OTP stays off
-    and no SMS is bought or sent.
+    Enabling this requires an approved paid provider and a deliberate
+    code change; the environment flag alone cannot enable phone OTP.
     """
     raise NotImplementedError("SMS provider not connected yet")
 
@@ -91,8 +90,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body))); self.end_headers()
         self.wfile.write(body)
     def body(self):
-        try: return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        except Exception: return {}
+        try:
+            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
     def current_user(self, c):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "): return None
@@ -102,27 +104,38 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- OTP ----- 
     def otp_send(self, channel, dest):
-        if channel == "phone" and not SMS_OTP_ENABLED:
+        if channel == "phone":
             return self.reply(503, {"error": "phone_otp_disabled",
                 "message": "Phone OTP is ready but switched off until an SMS provider is connected. Use email OTP."})
         c = db(); now = int(time.time())
-        last = c.execute("SELECT created_at FROM otps WHERE channel=? AND destination=? ORDER BY id DESC",
-                         (channel, dest)).fetchone()
-        if last and now - last["created_at"] < OTP_RESEND_COOLDOWN:
-            return self.reply(429, {"error": "too_soon", "retry_after": OTP_RESEND_COOLDOWN - (now - last["created_at"])})
-        code = f"{secrets.randbelow(1000000):06d}"
-        c.execute("DELETE FROM otps WHERE channel=? AND destination=?", (channel, dest))
-        c.execute("INSERT INTO otps(channel,destination,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)",
-                  (channel, dest, sha(dest + ":" + code), now + OTP_TTL, now))
-        c.commit(); c.close()
-        delivered = False
         try:
-            delivered = send_email_otp(dest, code) if channel == "email" else send_sms_otp(dest, code)
-        except NotImplementedError:
-            return self.reply(501, {"error": "sms_provider_not_connected"})
+            c.execute("BEGIN IMMEDIATE")
+            last = c.execute("SELECT created_at FROM otps WHERE channel=? AND destination=? ORDER BY id DESC",
+                             (channel, dest)).fetchone()
+            if last and now - last["created_at"] < OTP_RESEND_COOLDOWN:
+                c.rollback()
+                return self.reply(429, {"error": "too_soon",
+                    "retry_after": OTP_RESEND_COOLDOWN - (now - last["created_at"])})
+            code = f"{secrets.randbelow(1000000):06d}"
+            c.execute("DELETE FROM otps WHERE channel=? AND destination=?", (channel, dest))
+            cur = c.execute("INSERT INTO otps(channel,destination,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)",
+                            (channel, dest, sha(dest + ":" + code), now + OTP_TTL, now))
+            otp_id = cur.lastrowid
+            c.commit()
+        finally:
+            c.close()
+        delivered = False
+        delivery_error = False
+        try:
+            delivered = send_email_otp(dest, code)
         except Exception:
-            return self.reply(502, {"error": "delivery_failed"})
+            delivery_error = True
         if not delivered and not DEV_OTP_ECHO:
+            c = db()
+            c.execute("DELETE FROM otps WHERE id=?", (otp_id,)); c.commit(); c.close()
+            if delivery_error:
+                return self.reply(502, {"error": "delivery_failed",
+                    "message": "Email delivery failed. Check the SMTP settings on the host."})
             return self.reply(503, {"error": "email_not_configured",
                 "message": "Set SMTP_HOST/SMTP_USER/SMTP_PASSWORD on the host (never in code)."})
         out = {"ok": True, "channel": channel, "expires_in": OTP_TTL}
@@ -130,41 +143,65 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, out)
 
     def otp_verify(self, channel, dest, data):
-        if channel == "phone" and not SMS_OTP_ENABLED:
+        if channel == "phone":
             return self.reply(503, {"error": "phone_otp_disabled"})
         code = str(data.get("code", "")).strip()
-        c = db(); now = int(time.time())
-        row = c.execute("SELECT * FROM otps WHERE channel=? AND destination=? ORDER BY id DESC",
-                        (channel, dest)).fetchone()
-        if not row or row["expires_at"] < now:
-            return self.reply(400, {"error": "code_expired_or_missing"})
-        if row["attempts"] >= OTP_MAX_ATTEMPTS:
-            return self.reply(429, {"error": "too_many_attempts"})
-        if not hmac.compare_digest(row["code_hash"], sha(dest + ":" + code)):
-            c.execute("UPDATE otps SET attempts=attempts+1 WHERE id=?", (row["id"],)); c.commit()
-            return self.reply(400, {"error": "wrong_code"})
-        c.execute("DELETE FROM otps WHERE id=?", (row["id"],))
-        col = "email" if channel == "email" else "phone"
-        user = c.execute(f"SELECT * FROM users WHERE {col}=?", (dest,)).fetchone()
-        if not user:  # create account on first verified login
-            name = (data.get("name") or "").strip() or None
-            phone = (data.get("phone") or "").strip() or None
-            email = (data.get("email") or "").strip().lower() or None
-            if channel == "email": email = dest
-            else: phone = dest
-            if phone and not PHONE_RE.match(phone): return self.reply(400, {"error": "bad_phone"})
-            if email and not EMAIL_RE.match(email): return self.reply(400, {"error": "bad_email"})
-            try:
-                cur = c.execute("INSERT INTO users(email,phone,name,created_at) VALUES(?,?,?,?)",
-                                (email, phone, name, now))
-            except sqlite3.IntegrityError:
-                return self.reply(409, {"error": "email_or_phone_already_registered"})
-            user = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
-        token = secrets.token_urlsafe(32)
-        c.execute("INSERT INTO sessions(token_hash,user_id,created_at) VALUES(?,?,?)",
-                  (sha(token), user["id"], now)); c.commit()
-        return self.reply(200, {"ok": True, "token": token, "user": own_profile(user),
-                                "needs_handle_choice": user["handle"] is None})
+        now = int(time.time())
+        name = data.get("name")
+        phone = data.get("phone")
+        email = data.get("email")
+        if name is not None and not isinstance(name, str):
+            return self.reply(400, {"error": "bad_name"})
+        if phone is not None and not isinstance(phone, str):
+            return self.reply(400, {"error": "bad_phone"})
+        if email is not None and not isinstance(email, str):
+            return self.reply(400, {"error": "bad_email"})
+        name = (name or "").strip() or None
+        phone = (phone or "").strip() or None
+        email = (email or "").strip().lower() or None
+        if phone and not PHONE_RE.match(phone):
+            return self.reply(400, {"error": "bad_phone"})
+        if email and not EMAIL_RE.match(email):
+            return self.reply(400, {"error": "bad_email"})
+        c = db()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT * FROM otps WHERE channel=? AND destination=? ORDER BY id DESC",
+                            (channel, dest)).fetchone()
+            if not row or row["expires_at"] <= now:
+                c.rollback()
+                return self.reply(400, {"error": "code_expired_or_missing"})
+            if row["attempts"] >= OTP_MAX_ATTEMPTS:
+                c.rollback()
+                return self.reply(429, {"error": "too_many_attempts"})
+            if not re.fullmatch(r"[0-9]{6}", code) or not hmac.compare_digest(
+                    row["code_hash"], sha(dest + ":" + code)):
+                c.execute("UPDATE otps SET attempts=attempts+1 WHERE id=?", (row["id"],))
+                c.commit()
+                return self.reply(400, {"error": "wrong_code"})
+            col = "email" if channel == "email" else "phone"
+            user = c.execute(f"SELECT * FROM users WHERE {col}=?", (dest,)).fetchone()
+            if not user:  # create account on first verified login
+                if channel == "email":
+                    email = dest
+                else:
+                    phone = dest
+                try:
+                    cur = c.execute("INSERT INTO users(email,phone,name,created_at) VALUES(?,?,?,?)",
+                                    (email, phone, name, now))
+                except sqlite3.IntegrityError:
+                    c.rollback()
+                    return self.reply(409, {"error": "email_or_phone_already_registered"})
+                user = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+            c.execute("DELETE FROM otps WHERE id=?", (row["id"],))
+            token = secrets.token_urlsafe(32)
+            c.execute("INSERT INTO sessions(token_hash,user_id,created_at) VALUES(?,?,?)",
+                      (sha(token), user["id"], now))
+            c.commit()
+            return self.reply(200, {"ok": True, "token": token, "user": own_profile(user),
+                                    "needs_handle_choice": user["handle"] is None})
+        finally:
+            c.close()
 
     # ----- routing -----
     def do_GET(self):
@@ -202,24 +239,31 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not_found"})
 
     def do_POST(self):
-        path = urlparse(self.path).path; data = self.body(); c = db()
+        path = urlparse(self.path).path; data = self.body()
+        if data is None:
+            return self.reply(400, {"error": "invalid_json", "message": "Request body must be a JSON object."})
         # Both logins kept: email OTP live, phone OTP ready but disabled.
         if path in ("/auth/email-otp/send", "/auth/otp/send") and data.get("channel", "email") == "email":
-            email = (data.get("email") or "").strip().lower()
+            raw_email = data.get("email")
+            email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
             if not EMAIL_RE.match(email): return self.reply(400, {"error": "bad_email"})
             return self.otp_send("email", email)
-        if path in ("/auth/phone-otp/send", "/auth/otp/send"):
-            phone = (data.get("phone") or "").strip()
-            if not PHONE_RE.match(phone): return self.reply(400, {"error": "bad_phone"})
-            return self.otp_send("phone", phone)
+        if path == "/auth/phone-otp/send" or (
+                path == "/auth/otp/send" and data.get("channel") == "phone"):
+            return self.otp_send("phone", "")
+        if path == "/auth/otp/send":
+            return self.reply(400, {"error": "invalid_channel"})
         if path in ("/auth/email-otp/verify", "/auth/otp/verify") and data.get("channel", "email") == "email":
-            email = (data.get("email") or "").strip().lower()
+            raw_email = data.get("email")
+            email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
             if not EMAIL_RE.match(email): return self.reply(400, {"error": "bad_email"})
             return self.otp_verify("email", email, data)
-        if path in ("/auth/phone-otp/verify", "/auth/otp/verify"):
-            phone = (data.get("phone") or "").strip()
-            if not PHONE_RE.match(phone): return self.reply(400, {"error": "bad_phone"})
-            return self.otp_verify("phone", phone, data)
+        if path == "/auth/phone-otp/verify" or (
+                path == "/auth/otp/verify" and data.get("channel") == "phone"):
+            return self.otp_verify("phone", "", data)
+        if path == "/auth/otp/verify":
+            return self.reply(400, {"error": "invalid_channel"})
+        c = db()
         me = self.current_user(c)
         if not me: return self.reply(401, {"error": "login_required"})
         if path == "/messages":
@@ -236,7 +280,10 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not_found"})
 
     def do_PUT(self):
-        path = urlparse(self.path).path; data = self.body(); c = db()
+        path = urlparse(self.path).path; data = self.body()
+        if data is None:
+            return self.reply(400, {"error": "invalid_json", "message": "Request body must be a JSON object."})
+        c = db()
         me = self.current_user(c)
         if not me: return self.reply(401, {"error": "login_required"})
         if path == "/me/handle":

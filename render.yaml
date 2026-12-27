@@ -1,0 +1,27 @@
+# Free-tier Render blueprint. Secrets are set in Render's dashboard,
+# never in this file. Free disk is temporary: SQLite can reset on redeploy.
+services:
+  - type: web
+    name: baatcheet-server
+    runtime: python
+    plan: free
+    buildCommand: "true"  # standard library only, nothing to install
+    startCommand: python3 server.py
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEV_OTP_ECHO
+        value: "false"
+      - key: SMS_OTP_ENABLED
+        value: "false"
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false

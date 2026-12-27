@@ -178,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/me": return self.reply(200, {"user": own_profile(me)})
         if u.path == "/users/lookup":
             handle = (q.get("handle", [""])[0]).lstrip("@").lower()
-            phone = q.get("phone", [""])[0]
+            phone = q.get("phone", [""])[0].replace(chr(32), chr(43)).strip()
             row = (c.execute("SELECT * FROM users WHERE handle=?", (handle,)).fetchone() if handle
                    else c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone())
             if not row: return self.reply(404, {"error": "user_not_found"})

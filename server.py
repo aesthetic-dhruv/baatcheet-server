@@ -1,6 +1,7 @@
 """BaatCheet server - Python standard library only, no dependencies.
 
-Login: email OTP (live, via SMTP env vars) AND phone OTP (wired but
+Login: email OTP plus required phone, or Raj/Angel one-time skip codes
+(phone-skip ABC123DE, email-skip 1234AB). Phone OTP is wired but
 DISABLED until an SMS provider is connected - see send_sms_otp).
 No secrets in code: every credential comes from environment variables.
 Dev mode: DEV_OTP_ECHO=true returns the code in the API response so the
@@ -23,6 +24,11 @@ DB_PATH = os.environ.get("DATABASE_PATH", "baatcheet.db")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_RE = re.compile(r"^\+?[0-9]{7,15}$")
 HANDLE_RE = re.compile(r"^[a-z0-9_]{3,24}$")
+PHONE_SKIP_CODE_RE = re.compile(r"[A-Z]{3}[0-9]{3}[A-Z]{2}")
+EMAIL_SKIP_CODE_RE = re.compile(r"[0-9]{4}[A-Z]{2}")
+SKIP_CODE_TTL = int(os.environ.get("SKIP_CODE_TTL_SECONDS", str(7 * 24 * 3600)))
+SECRET_MAX_FAILURES = int(os.environ.get("SECRET_MAX_FAILURES", "5"))
+SECRET_LOCKOUT_SECONDS = int(os.environ.get("SECRET_LOCKOUT_SECONDS", "900"))
 
 def db():
     c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row; return c
@@ -39,12 +45,89 @@ def init_db():
       created_at INTEGER);
     CREATE TABLE IF NOT EXISTS sessions(
       token_hash TEXT PRIMARY KEY, user_id INTEGER, created_at INTEGER);
-    CREATE TABLE IF NOT EXISTS messages(
+    CREATE TABLE IF NOT EXISTS skip_codes(code_hash TEXT PRIMARY KEY, kind TEXT, bound_email TEXT, bound_handle TEXT, created_at INTEGER, expires_at INTEGER, used_at INTEGER, used_by INTEGER);
+CREATE TABLE IF NOT EXISTS auth_attempts(ip_hash TEXT, kind TEXT, failures INTEGER DEFAULT 0, window_start INTEGER, blocked_until INTEGER DEFAULT 0, PRIMARY KEY(ip_hash, kind));
+CREATE TABLE IF NOT EXISTS messages(
       id INTEGER PRIMARY KEY, sender_id INTEGER, recipient_id INTEGER,
       text TEXT, created_at INTEGER);
-    """); c.commit(); c.close()
+    """)
+    columns = [row[1] for row in c.execute("PRAGMA table_info(users)")]
+    for column in ("phone_skipped", "email_skipped"):
+        if column not in columns:
+            c.execute("ALTER TABLE users ADD COLUMN " + column + " INTEGER DEFAULT 0")
+    c.commit(); c.close()
 
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
+
+def admin_secret():
+    return os.environ.get("BAATCHEET_CODE_PEPPER") or os.environ.get("BAATCHEET_ADMIN_PASSWORD_HASH") or os.environ.get("BAATCHEET_ADMIN_PASSWORD")
+
+def admin_configured():
+    return bool(os.environ.get("BAATCHEET_ADMIN_PASSWORD_HASH") or os.environ.get("BAATCHEET_ADMIN_PASSWORD"))
+
+def check_admin_password(password):
+    expected_hash = os.environ.get("BAATCHEET_ADMIN_PASSWORD_HASH")
+    if expected_hash:
+        return bool(password) and hmac.compare_digest(sha(str(password)), expected_hash.strip().lower())
+    expected = os.environ.get("BAATCHEET_ADMIN_PASSWORD")
+    return bool(expected and password) and hmac.compare_digest(str(password), expected)
+
+def skip_code_hash(kind, code):
+    secret = admin_secret() or ""
+    return hmac.new(secret.encode(), (kind + ":" + code).encode(), hashlib.sha256).hexdigest()
+
+def generate_skip_code(kind):
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if kind == "phone":
+        return "".join(secrets.choice(letters) for _ in range(3)) + "".join(secrets.choice("0123456789") for _ in range(3)) + "".join(secrets.choice(letters) for _ in range(2))
+    return "".join(secrets.choice("0123456789") for _ in range(4)) + "".join(secrets.choice(letters) for _ in range(2))
+
+def normalize_phone(value):
+    return re.sub(r"[\s-]", "", str(value or "").strip())
+
+def parse_phone_or_skip_code(data):
+    phone = normalize_phone(data.get("phone"))
+    code = str(data.get("phone_skip_code") or data.get("secret_code") or "").strip().upper()
+    if bool(phone) == bool(code):
+        return None, None, "phone_or_phone_skip_code_required"
+    if phone and not PHONE_RE.match(phone):
+        return None, None, "invalid_phone"
+    if code and not PHONE_SKIP_CODE_RE.fullmatch(code):
+        return None, None, "invalid_phone_skip_code"
+    return phone or None, code or None, None
+
+def attempt_blocked(c, ip_hash, kind):
+    row = c.execute("SELECT blocked_until FROM auth_attempts WHERE ip_hash=? AND kind=?", (ip_hash, kind)).fetchone()
+    return bool(row and row["blocked_until"] and row["blocked_until"] > int(time.time()))
+
+def record_failure(c, ip_hash, kind):
+    now = int(time.time())
+    row = c.execute("SELECT failures, window_start FROM auth_attempts WHERE ip_hash=? AND kind=?", (ip_hash, kind)).fetchone()
+    if not row or now - (row["window_start"] or 0) > SECRET_LOCKOUT_SECONDS:
+        failures, window_start = 1, now
+    else:
+        failures, window_start = row["failures"] + 1, row["window_start"]
+    blocked_until = now + SECRET_LOCKOUT_SECONDS if failures >= SECRET_MAX_FAILURES else 0
+    c.execute("INSERT OR REPLACE INTO auth_attempts(ip_hash, kind, failures, window_start, blocked_until) VALUES(?,?,?,?,?)", (ip_hash, kind, failures, window_start, blocked_until))
+
+def clear_failures(c, ip_hash, kind):
+    c.execute("DELETE FROM auth_attempts WHERE ip_hash=? AND kind=?", (ip_hash, kind))
+
+def find_skip_code(c, kind, code, email=None, handle=None):
+    if not admin_secret():
+        return None
+    row = c.execute("SELECT * FROM skip_codes WHERE code_hash=? AND kind=?", (skip_code_hash(kind, code), kind)).fetchone()
+    if not row or row["used_at"] or row["expires_at"] <= int(time.time()):
+        return None
+    if row["bound_email"] and row["bound_email"] != email:
+        return None
+    if row["bound_handle"] and row["bound_handle"] != handle:
+        return None
+    return row
+
+def consume_skip_code(c, row, user_id):
+    cur = c.execute("UPDATE skip_codes SET used_at=?, used_by=? WHERE code_hash=? AND used_at IS NULL AND expires_at>?", (int(time.time()), user_id, row["code_hash"], int(time.time())))
+    return cur.rowcount == 1
 
 # ---------- delivery ----------
 def send_email_otp(email, code):
@@ -73,13 +156,98 @@ def send_sms_otp(phone, code):
 # ---------- profiles ----------
 def public_profile(u):
     """Handle set -> number hidden. Handle skipped -> number shown."""
-    p = {"id": u["id"], "name": u["name"], "handle": u["handle"]}
+    p = {"id": u["id"], "name": u["name"], "handle": u["handle"], "phone_skipped": bool(u["phone_skipped"]) if "phone_skipped" in u.keys() else False, "email_skipped": bool(u["email_skipped"]) if "email_skipped" in u.keys() else False}
     p["phone"] = None if u["handle"] else u["phone"]
     return p
 
 def own_profile(u):
     return {"id": u["id"], "name": u["name"], "handle": u["handle"],
             "email": u["email"], "phone": u["phone"]}
+
+def make_session(c, user_id):
+    token = secrets.token_urlsafe(32)
+    c.execute("INSERT INTO sessions(token_hash, user_id, created_at) VALUES(?,?,?)", (sha(token), user_id, int(time.time())))
+    user = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    return {"ok": True, "token": token, "user": own_profile(user)}
+
+def secret_code_login(data, ip_hash=""):
+    handle = str(data.get("handle") or "").strip().lstrip("@").lower()
+    if not HANDLE_RE.match(handle):
+        return 400, {"error": "handle_required"}
+    email_code = str(data.get("email_skip_code") or "").strip().upper()
+    if not EMAIL_SKIP_CODE_RE.fullmatch(email_code):
+        return 400, {"error": "invalid_email_skip_code"}
+    phone, phone_code, error = parse_phone_or_skip_code(data)
+    if error:
+        return 400, {"error": error}
+    name = str(data.get("name") or "").strip() or None
+    c = db(); c.execute("BEGIN IMMEDIATE")
+    if attempt_blocked(c, ip_hash, "email_skip") or (phone_code and attempt_blocked(c, ip_hash, "phone_skip")):
+        c.rollback(); c.close(); return 429, {"error": "too_many_attempts", "retry_after_seconds": SECRET_LOCKOUT_SECONDS}
+    email_row = find_skip_code(c, "email", email_code, handle=handle)
+    if not email_row:
+        record_failure(c, ip_hash, "email_skip"); c.commit(); c.close()
+        return 403, {"error": "invalid_email_skip_code"}
+    phone_row = None
+    if phone_code:
+        phone_row = find_skip_code(c, "phone", phone_code, handle=handle)
+        if not phone_row:
+            record_failure(c, ip_hash, "phone_skip"); c.commit(); c.close()
+            return 403, {"error": "invalid_phone_skip_code"}
+    user = c.execute("SELECT * FROM users WHERE handle=?", (handle,)).fetchone()
+    if phone:
+        owner = c.execute("SELECT id FROM users WHERE phone=?", (phone,)).fetchone()
+        if owner and (not user or owner["id"] != user["id"]):
+            c.rollback(); c.close(); return 409, {"error": "phone_already_used"}
+    if user:
+        uid = user["id"]
+        c.execute("UPDATE users SET phone=COALESCE(?, phone), phone_skipped=?, email_skipped=1, name=COALESCE(?, name) WHERE id=?", (phone, 1 if phone_code else 0, name, uid))
+    else:
+        cur = c.execute("INSERT INTO users(email, phone, name, handle, phone_skipped, email_skipped, created_at) VALUES(NULL,?,?,?,?,1,?)", (phone, name, handle, 1 if phone_code else 0, int(time.time())))
+        uid = cur.lastrowid
+    if not consume_skip_code(c, email_row, uid) or (phone_row and not consume_skip_code(c, phone_row, uid)):
+        c.rollback(); c.close(); return 403, {"error": "invalid_secret_code"}
+    clear_failures(c, ip_hash, "email_skip"); clear_failures(c, ip_hash, "phone_skip")
+    result = make_session(c, uid); c.commit(); c.close()
+    return 200, result
+
+def admin_create_skip_code(data, ip_hash="", password_header=None):
+    if not admin_configured():
+        return 503, {"error": "admin_password_not_configured"}
+    c = db(); c.execute("BEGIN IMMEDIATE")
+    if attempt_blocked(c, ip_hash, "admin_password"):
+        c.rollback(); c.close(); return 429, {"error": "too_many_attempts", "retry_after_seconds": SECRET_LOCKOUT_SECONDS}
+    if not check_admin_password(data.get("password") or password_header):
+        record_failure(c, ip_hash, "admin_password"); c.commit(); c.close()
+        return 403, {"error": "wrong_admin_password"}
+    kind = str(data.get("kind") or "phone").strip().lower()
+    if kind not in ("phone", "email"):
+        c.rollback(); c.close(); return 400, {"error": "invalid_kind"}
+    bound_email = str(data.get("bound_email") or "").strip().lower() or None
+    bound_handle = str(data.get("bound_handle") or "").strip().lstrip("@").lower() or None
+    if bound_email and not EMAIL_RE.match(bound_email):
+        c.rollback(); c.close(); return 400, {"error": "invalid_bound_email"}
+    if bound_handle and not HANDLE_RE.match(bound_handle):
+        c.rollback(); c.close(); return 400, {"error": "invalid_bound_handle"}
+    try:
+        days = int(data.get("expires_in_days") or 7)
+    except (TypeError, ValueError):
+        days = 7
+    days = max(1, min(days, 30))
+    expires_at = int(time.time()) + days * 24 * 3600
+    code = None
+    for _ in range(20):
+        candidate = generate_skip_code(kind)
+        try:
+            c.execute("INSERT INTO skip_codes(code_hash, kind, bound_email, bound_handle, created_at, expires_at) VALUES(?,?,?,?,?,?)", (skip_code_hash(kind, candidate), kind, bound_email, bound_handle, int(time.time()), expires_at))
+            code = candidate; break
+        except sqlite3.IntegrityError:
+            continue
+    if not code:
+        c.rollback(); c.close(); return 500, {"error": "code_generation_failed"}
+    clear_failures(c, ip_hash, "admin_password")
+    c.commit(); c.close()
+    return 201, {"ok": True, "kind": kind, "code": code, "expires_at": expires_at, "bound_email": bound_email, "bound_handle": bound_handle}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -103,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
         return c.execute("SELECT * FROM users WHERE id=?", (row["user_id"],)).fetchone() if row else None
 
     # ----- OTP ----- 
-    def otp_send(self, channel, dest):
+    def otp_send(self, channel, dest, data=None):
         if channel == "phone":
             return self.reply(503, {"error": "phone_otp_disabled",
                 "message": "Phone OTP is ready but switched off until an SMS provider is connected. Use email OTP."})
@@ -309,6 +477,8 @@ class Handler(BaseHTTPRequestHandler):
             user = c.execute("SELECT * FROM users WHERE id=?", (me["id"],)).fetchone()
             return self.reply(200, {"user": own_profile(user)})
         return self.reply(404, {"error": "not_found"})
+
+init_db()
 
 if __name__ == "__main__":
     init_db()

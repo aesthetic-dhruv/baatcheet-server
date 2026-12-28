@@ -1,5 +1,5 @@
 """Smoke test: email OTP login, handle privacy, messages, phone OTP off."""
-import hashlib, json, os, sqlite3, subprocess, sys, tempfile, time, urllib.request, urllib.error
+import hashlib, json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.request, urllib.error
 
 PORT = "18099"; BASE = f"http://127.0.0.1:{PORT}"
 
@@ -22,7 +22,7 @@ def call_invalid_json():
 
 
 def signup(email, name, phone):
-    s, r = call("POST", "/auth/email-otp/send", {"email": email})
+    s, r = call("POST", "/auth/email-otp/send", {"email": email, "phone": phone})
     assert s == 200 and r["dev_code"], (s, r)  # dev echo on in this test only
     s, r = call("POST", "/auth/email-otp/verify",
                 {"email": email, "code": r["dev_code"], "name": name, "phone": phone})
@@ -33,7 +33,7 @@ tmpdir = tempfile.TemporaryDirectory()
 db_path = os.path.join(tmpdir.name, "baatcheet.db")
 env = {**os.environ, "PORT": PORT, "DEV_OTP_ECHO": "true",
        "APP_ENV": "development", "SMS_OTP_ENABLED": "true",
-       "DATABASE_PATH": db_path}
+       "DATABASE_PATH": db_path, "BAATCHEET_ADMIN_PASSWORD": "123456", "BAATCHEET_CODE_PEPPER": "test-only-pepper"}
 proc = subprocess.Popen([sys.executable, "server.py"], env=env)
 try:
     for _ in range(50):
@@ -53,7 +53,33 @@ try:
                 {"phone": "+919999999999", "code": "123456"})
     assert s == 503 and r["error"] == "phone_otp_disabled", (s, r)
     # OTPs are stored as hashes and resend requests are rate-limited.
-    s, r = call("POST", "/auth/email-otp/send", {"email": "cooldown@example.com"})
+    s, r = call("POST", "/auth/email-otp/send", {"email": "nophone@example.com"})
+    assert s == 400 and r["error"] == "phone_or_phone_skip_code_required", (s, r)
+    s, r = call("POST", "/admin/skip-codes", {"password": "000000", "kind": "phone"})
+    assert s == 403 and r["error"] == "wrong_admin_password", (s, r)
+    s, r = call("POST", "/admin/verify-password", {"password": "123456"})
+    assert s == 200 and r["ok"], (s, r)
+    s, r = call("POST", "/admin/skip-codes", {"password": "123456", "kind": "phone", "bound_email": "skipphone@example.com"})
+    assert s == 201 and re.fullmatch(r"[A-Z]{3}[0-9]{3}[A-Z]{2}", r["code"]), (s, r)
+    phone_skip_code = r["code"]
+    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": "ZZZ999ZZ"})
+    assert s == 403 and r["error"] == "invalid_phone_skip_code", (s, r)
+    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": phone_skip_code})
+    assert s == 200 and r["dev_code"], (s, r)
+    s, r = call("POST", "/auth/email-otp/verify", {"email": "skipphone@example.com", "code": r["dev_code"], "phone_skip_code": phone_skip_code, "name": "Skip Phone"})
+    assert s == 200 and r["user"]["phone"] is None and r["user"]["phone_skipped"], (s, r)
+    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": phone_skip_code})
+    assert s == 403 and r["error"] == "invalid_phone_skip_code", (s, r)
+    s, r = call("POST", "/admin/skip-codes", {"password": "123456", "kind": "email", "bound_handle": "skipemail"})
+    assert s == 201 and re.fullmatch(r"[0-9]{4}[A-Z]{2}", r["code"]), (s, r)
+    email_skip_code = r["code"]
+    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "name": "Skip Email", "phone": "+919876500001", "email_skip_code": "0000ZZ"})
+    assert s == 403 and r["error"] == "invalid_email_skip_code", (s, r)
+    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "name": "Skip Email", "phone": "+919876500001", "email_skip_code": email_skip_code})
+    assert s == 200 and r["user"]["email"] is None and r["user"]["email_skipped"] and r["user"]["phone"] == "+919876500001", (s, r)
+    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "phone": "+919876500001", "email_skip_code": email_skip_code})
+    assert s == 403 and r["error"] == "invalid_email_skip_code", (s, r)
+    s, r = call("POST", "/auth/email-otp/send", {"email": "cooldown@example.com", "phone": "+919876500002"})
     assert s == 200 and len(r["dev_code"]) == 6, (s, r)
     conn = sqlite3.connect(db_path)
     code_hash = conn.execute("SELECT code_hash FROM otps WHERE destination=?",
@@ -62,7 +88,33 @@ try:
         f"cooldown@example.com:{r['dev_code']}".encode()).hexdigest()
     assert code_hash != r["dev_code"]
     conn.close()
-    s, r = call("POST", "/auth/email-otp/send", {"email": "cooldown@example.com"})
+    s, r = call("POST", "/auth/email-otp/send", {"email": "nophone@example.com"})
+    assert s == 400 and r["error"] == "phone_or_phone_skip_code_required", (s, r)
+    s, r = call("POST", "/admin/skip-codes", {"password": "000000", "kind": "phone"})
+    assert s == 403 and r["error"] == "wrong_admin_password", (s, r)
+    s, r = call("POST", "/admin/verify-password", {"password": "123456"})
+    assert s == 200 and r["ok"], (s, r)
+    s, r = call("POST", "/admin/skip-codes", {"password": "123456", "kind": "phone", "bound_email": "skipphone@example.com"})
+    assert s == 201 and re.fullmatch(r"[A-Z]{3}[0-9]{3}[A-Z]{2}", r["code"]), (s, r)
+    phone_skip_code = r["code"]
+    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": "ZZZ999ZZ"})
+    assert s == 403 and r["error"] == "invalid_phone_skip_code", (s, r)
+    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": phone_skip_code})
+    assert s == 200 and r["dev_code"], (s, r)
+    s, r = call("POST", "/auth/email-otp/verify", {"email": "skipphone@example.com", "code": r["dev_code"], "phone_skip_code": phone_skip_code, "name": "Skip Phone"})
+    assert s == 200 and r["user"]["phone"] is None and r["user"]["phone_skipped"], (s, r)
+    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": phone_skip_code})
+    assert s == 403 and r["error"] == "invalid_phone_skip_code", (s, r)
+    s, r = call("POST", "/admin/skip-codes", {"password": "123456", "kind": "email", "bound_handle": "skipemail"})
+    assert s == 201 and re.fullmatch(r"[0-9]{4}[A-Z]{2}", r["code"]), (s, r)
+    email_skip_code = r["code"]
+    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "name": "Skip Email", "phone": "+919876500001", "email_skip_code": "0000ZZ"})
+    assert s == 403 and r["error"] == "invalid_email_skip_code", (s, r)
+    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "name": "Skip Email", "phone": "+919876500001", "email_skip_code": email_skip_code})
+    assert s == 200 and r["user"]["email"] is None and r["user"]["email_skipped"] and r["user"]["phone"] == "+919876500001", (s, r)
+    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "phone": "+919876500001", "email_skip_code": email_skip_code})
+    assert s == 403 and r["error"] == "invalid_email_skip_code", (s, r)
+    s, r = call("POST", "/auth/email-otp/send", {"email": "cooldown@example.com", "phone": "+919876500002"})
     assert s == 429 and r["error"] == "too_soon" and r["retry_after"] > 0, (s, r)
     # Five failed checks exhaust the code; even the right code is then rejected.
     s, r = call("POST", "/auth/email-otp/send", {"email": "locked@example.com"})

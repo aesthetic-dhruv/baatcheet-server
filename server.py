@@ -11,7 +11,7 @@ APP_ENV=production, so it can never leak in the public build.
 import hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs; from mimo_ai import mimo_reply
 
 APP_ENV = os.environ.get("APP_ENV", "development")
 DEV_OTP_ECHO = os.environ.get("DEV_OTP_ECHO", "false").lower() == "true" and APP_ENV != "production"
@@ -463,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path; data = self.body()
         if data is None:
             return self.reply(400, {"error": "invalid_json", "message": "Request body must be a JSON object."})
-        # Both logins kept: email OTP live, phone OTP ready but disabled.
+        if path == "/api/mimo/chat": status, payload = mimo_reply(data); return self.reply(status, payload)
         if path in ("/auth/email-otp/send", "/auth/otp/send") and data.get("channel", "email") == "email":
             raw_email = data.get("email")
             email = raw_email.strip().lower() if isinstance(raw_email, str) else ""

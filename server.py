@@ -162,7 +162,9 @@ def public_profile(u):
 
 def own_profile(u):
     return {"id": u["id"], "name": u["name"], "handle": u["handle"],
-            "email": u["email"], "phone": u["phone"]}
+            "email": u["email"], "phone": u["phone"],
+            "phone_skipped": bool(u["phone_skipped"]) if "phone_skipped" in u.keys() else False,
+            "email_skipped": bool(u["email_skipped"]) if "email_skipped" in u.keys() else False}
 
 def make_session(c, user_id):
     token = secrets.token_urlsafe(32)
@@ -274,6 +276,12 @@ class Handler(BaseHTTPRequestHandler):
         ip = forwarded.split(",")[0].strip() if forwarded else self.client_address[0]
         return sha("ip:" + ip)
 
+    def ip_hash(self):
+        forwarded = self.headers.get("X-Forwarded-For", "") if hasattr(self.headers, "get") else ""
+        client = getattr(self, "client_address", ("unknown",))[0]
+        ip = forwarded.split(",")[0].strip() if forwarded else client
+        return sha("ip:" + str(ip))
+
     def body(self):
         try:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -292,6 +300,18 @@ class Handler(BaseHTTPRequestHandler):
         if channel == "phone":
             return self.reply(503, {"error": "phone_otp_disabled",
                 "message": "Phone OTP is ready but switched off until an SMS provider is connected. Use email OTP."})
+        phone, skip_code, error = parse_phone_or_skip_code(data or {})
+        if error:
+            return self.reply(400, {"error": error})
+        if skip_code:
+            c = db()
+            if attempt_blocked(c, self.ip_hash(), "phone_skip"):
+                c.close(); return self.reply(429, {"error": "too_many_attempts", "retry_after_seconds": SECRET_LOCKOUT_SECONDS})
+            bound_handle = str((data or {}).get("handle") or "").strip().lstrip("@").lower() or None
+            if not find_skip_code(c, "phone", skip_code, email=dest, handle=bound_handle):
+                record_failure(c, self.ip_hash(), "phone_skip"); c.commit(); c.close()
+                return self.reply(403, {"error": "invalid_phone_skip_code"})
+            c.close()
         c = db(); now = int(time.time())
         try:
             c.execute("BEGIN IMMEDIATE")
@@ -342,10 +362,13 @@ class Handler(BaseHTTPRequestHandler):
         if email is not None and not isinstance(email, str):
             return self.reply(400, {"error": "bad_email"})
         name = (name or "").strip() or None
-        phone = (phone or "").strip() or None
         email = (email or "").strip().lower() or None
-        if phone and not PHONE_RE.match(phone):
-            return self.reply(400, {"error": "bad_phone"})
+        phone, skip_code, error = parse_phone_or_skip_code(data)
+        if error:
+            return self.reply(400, {"error": error})
+        handle = str(data.get("handle") or "").strip().lstrip("@").lower() or None
+        if handle and not HANDLE_RE.match(handle):
+            return self.reply(400, {"error": "invalid_handle"})
         if email and not EMAIL_RE.match(email):
             return self.reply(400, {"error": "bad_email"})
         c = db()
@@ -364,20 +387,33 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("UPDATE otps SET attempts=attempts+1 WHERE id=?", (row["id"],))
                 c.commit()
                 return self.reply(400, {"error": "wrong_code"})
-            col = "email" if channel == "email" else "phone"
-            user = c.execute(f"SELECT * FROM users WHERE {col}=?", (dest,)).fetchone()
-            if not user:  # create account on first verified login
-                if channel == "email":
-                    email = dest
-                else:
-                    phone = dest
-                try:
-                    cur = c.execute("INSERT INTO users(email,phone,name,created_at) VALUES(?,?,?,?)",
-                                    (email, phone, name, now))
-                except sqlite3.IntegrityError:
-                    c.rollback()
-                    return self.reply(409, {"error": "email_or_phone_already_registered"})
-                user = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+            skip_row = None
+            if skip_code:
+                if attempt_blocked(c, self.ip_hash(), "phone_skip"):
+                    c.rollback(); return self.reply(429, {"error": "too_many_attempts", "retry_after_seconds": SECRET_LOCKOUT_SECONDS})
+                skip_row = find_skip_code(c, "phone", skip_code, email=dest, handle=handle)
+                if not skip_row:
+                    record_failure(c, self.ip_hash(), "phone_skip"); c.commit()
+                    return self.reply(403, {"error": "invalid_phone_skip_code"})
+            user = c.execute("SELECT * FROM users WHERE email=?", (dest,)).fetchone()
+            if phone:
+                owner = c.execute("SELECT id FROM users WHERE phone=?", (phone,)).fetchone()
+                if owner and (not user or owner["id"] != user["id"]):
+                    c.rollback(); return self.reply(409, {"error": "phone_already_used"})
+            if handle:
+                owner = c.execute("SELECT id FROM users WHERE handle=?", (handle,)).fetchone()
+                if owner and (not user or owner["id"] != user["id"]):
+                    c.rollback(); return self.reply(409, {"error": "handle_taken"})
+            if not user:
+                cur = c.execute("INSERT INTO users(email,phone,name,handle,phone_skipped,email_skipped,created_at) VALUES(?,?,?,?,?,?,?)", (dest, phone, name, handle, 1 if skip_code else 0, 0, now))
+                uid = cur.lastrowid
+            else:
+                uid = user["id"]
+                c.execute("UPDATE users SET phone=COALESCE(?,phone), phone_skipped=?, email_skipped=0, name=COALESCE(?,name), handle=COALESCE(?,handle) WHERE id=?", (phone, 1 if skip_code else 0, name, handle, uid))
+            if skip_row and not consume_skip_code(c, skip_row, uid):
+                c.rollback(); return self.reply(403, {"error": "invalid_phone_skip_code"})
+            clear_failures(c, self.ip_hash(), "phone_skip")
+            user = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
             c.execute("DELETE FROM otps WHERE id=?", (row["id"],))
             token = secrets.token_urlsafe(32)
             c.execute("INSERT INTO sessions(token_hash,user_id,created_at) VALUES(?,?,?)",
@@ -394,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/health":
             return self.reply(200, {"ok": True, "email_otp": True,
                                     "phone_otp_enabled": SMS_OTP_ENABLED,
-                                    "dev_otp_echo": DEV_OTP_ECHO})
+                                    "dev_otp_echo": DEV_OTP_ECHO, "skip_codes_configured": admin_configured()})
         me = self.current_user(c)
         if not me: return self.reply(401, {"error": "login_required"})
         if u.path == "/me": return self.reply(200, {"user": own_profile(me)})
@@ -432,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
             raw_email = data.get("email")
             email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
             if not EMAIL_RE.match(email): return self.reply(400, {"error": "bad_email"})
-            return self.otp_send("email", email)
+            return self.otp_send("email", email, data)
         if path == "/auth/phone-otp/send" or (
                 path == "/auth/otp/send" and data.get("channel") == "phone"):
             return self.otp_send("phone", "")
@@ -448,6 +484,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.otp_verify("phone", "", data)
         if path == "/auth/otp/verify":
             return self.reply(400, {"error": "invalid_channel"})
+        if path == "/auth/secret-code/login":
+            status, payload = secret_code_login(data, self.ip_hash())
+            return self.reply(status, payload)
+        if path == "/admin/verify-password":
+            status, payload = admin_verify_password(data, self.ip_hash(), self.headers.get("X-Admin-Password"))
+            return self.reply(status, payload)
+        if path in ("/admin/skip-codes", "/admin/phone-skip-codes", "/admin/email-skip-codes"):
+            if path.endswith("phone-skip-codes"):
+                data.setdefault("kind", "phone")
+            if path.endswith("email-skip-codes"):
+                data.setdefault("kind", "email")
+            status, payload = admin_create_skip_code(data, self.ip_hash(), self.headers.get("X-Admin-Password"))
+            return self.reply(status, payload)
         c = db()
         me = self.current_user(c)
         if not me: return self.reply(401, {"error": "login_required"})

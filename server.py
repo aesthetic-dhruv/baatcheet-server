@@ -211,6 +211,18 @@ def secret_code_login(data, ip_hash=""):
     result = make_session(c, uid); c.commit(); c.close()
     return 200, result
 
+def admin_verify_password(data, ip_hash="", password_header=None):
+    if not admin_configured():
+        return 503, {"error": "admin_password_not_configured"}
+    c = db(); c.execute("BEGIN IMMEDIATE")
+    if attempt_blocked(c, ip_hash, "admin_password"):
+        c.rollback(); c.close(); return 429, {"error": "too_many_attempts", "retry_after_seconds": SECRET_LOCKOUT_SECONDS}
+    if not check_admin_password(data.get("password") or password_header):
+        record_failure(c, ip_hash, "admin_password"); c.commit(); c.close()
+        return 403, {"error": "wrong_admin_password"}
+    clear_failures(c, ip_hash, "admin_password"); c.commit(); c.close()
+    return 200, {"ok": True}
+
 def admin_create_skip_code(data, ip_hash="", password_header=None):
     if not admin_configured():
         return 503, {"error": "admin_password_not_configured"}

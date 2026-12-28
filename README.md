@@ -50,6 +50,22 @@ be added/changed/removed anytime.
 Codes are stored hashed, expire in 10 minutes, max 5 attempts. Session
 tokens are stored hashed. Data lives in SQLite (`DATABASE_PATH`).
 
+## Phone required + one-time skip codes
+
+Email OTP send/verify require exactly one of `phone` or `phone_skip_code`
+(format `ABC123DE`); without either, no OTP is sent and login is refused.
+The phone is saved on the account. Email can be skipped only with a separate
+`email_skip_code` (format `1234AB`) plus a handle, via
+`POST /auth/secret-code/login` with phone or a phone-skip code.
+
+Skip codes are created only by Raj/Angel through The Code Generator app
+(`POST /admin/skip-codes`, admin password checked on the server). Codes are
+stored as HMAC hashes, expire (default 7 days, max 30), are consumed on
+first successful use, and a fresh code is required for every later login or
+reinstall. Wrong secret-code/admin-password attempts are rate-limited
+(5 failures per IP, then 15 minutes blocked). Optional `bound_email` /
+`bound_handle` restricts a code to one account.
+
 ## Secrets - never in code
 
 No secret is in this repo, including the email password. Set these as

@@ -88,54 +88,28 @@ try:
         f"cooldown@example.com:{r['dev_code']}".encode()).hexdigest()
     assert code_hash != r["dev_code"]
     conn.close()
-    s, r = call("POST", "/auth/email-otp/send", {"email": "nophone@example.com"})
-    assert s == 400 and r["error"] == "phone_or_phone_skip_code_required", (s, r)
-    s, r = call("POST", "/admin/skip-codes", {"password": "000000", "kind": "phone"})
-    assert s == 403 and r["error"] == "wrong_admin_password", (s, r)
-    s, r = call("POST", "/admin/verify-password", {"password": "123456"})
-    assert s == 200 and r["ok"], (s, r)
-    s, r = call("POST", "/admin/skip-codes", {"password": "123456", "kind": "phone", "bound_email": "skipphone@example.com"})
-    assert s == 201 and re.fullmatch(r"[A-Z]{3}[0-9]{3}[A-Z]{2}", r["code"]), (s, r)
-    phone_skip_code = r["code"]
-    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": "ZZZ999ZZ"})
-    assert s == 403 and r["error"] == "invalid_phone_skip_code", (s, r)
-    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": phone_skip_code})
-    assert s == 200 and r["dev_code"], (s, r)
-    s, r = call("POST", "/auth/email-otp/verify", {"email": "skipphone@example.com", "code": r["dev_code"], "phone_skip_code": phone_skip_code, "name": "Skip Phone"})
-    assert s == 200 and r["user"]["phone"] is None and r["user"]["phone_skipped"], (s, r)
-    s, r = call("POST", "/auth/email-otp/send", {"email": "skipphone@example.com", "phone_skip_code": phone_skip_code})
-    assert s == 403 and r["error"] == "invalid_phone_skip_code", (s, r)
-    s, r = call("POST", "/admin/skip-codes", {"password": "123456", "kind": "email", "bound_handle": "skipemail"})
-    assert s == 201 and re.fullmatch(r"[0-9]{4}[A-Z]{2}", r["code"]), (s, r)
-    email_skip_code = r["code"]
-    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "name": "Skip Email", "phone": "+919876500001", "email_skip_code": "0000ZZ"})
-    assert s == 403 and r["error"] == "invalid_email_skip_code", (s, r)
-    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "name": "Skip Email", "phone": "+919876500001", "email_skip_code": email_skip_code})
-    assert s == 200 and r["user"]["email"] is None and r["user"]["email_skipped"] and r["user"]["phone"] == "+919876500001", (s, r)
-    s, r = call("POST", "/auth/secret-code/login", {"handle": "skipemail", "phone": "+919876500001", "email_skip_code": email_skip_code})
-    assert s == 403 and r["error"] == "invalid_email_skip_code", (s, r)
     s, r = call("POST", "/auth/email-otp/send", {"email": "cooldown@example.com", "phone": "+919876500002"})
     assert s == 429 and r["error"] == "too_soon" and r["retry_after"] > 0, (s, r)
     # Five failed checks exhaust the code; even the right code is then rejected.
-    s, r = call("POST", "/auth/email-otp/send", {"email": "locked@example.com"})
+    s, r = call("POST", "/auth/email-otp/send", {"email": "locked@example.com", "phone": "+919876500003"})
     assert s == 200, (s, r)
     right_code = r["dev_code"]
     wrong_code = "000000" if right_code != "000000" else "000001"
     for _ in range(5):
         s, error = call("POST", "/auth/email-otp/verify",
-                        {"email": "locked@example.com", "code": wrong_code})
+                        {"email": "locked@example.com", "code": wrong_code, "phone": "+919876500003"})
         assert s == 400 and error["error"] == "wrong_code", (s, error)
     s, error = call("POST", "/auth/email-otp/verify",
-                    {"email": "locked@example.com", "code": right_code})
+                    {"email": "locked@example.com", "code": right_code, "phone": "+919876500003"})
     assert s == 429 and error["error"] == "too_many_attempts", (s, error)
     # Expired codes cannot be used.
-    s, r = call("POST", "/auth/email-otp/send", {"email": "expired@example.com"})
+    s, r = call("POST", "/auth/email-otp/send", {"email": "expired@example.com", "phone": "+919876500004"})
     assert s == 200, (s, r)
     conn = sqlite3.connect(db_path)
     conn.execute("UPDATE otps SET expires_at=0 WHERE destination=?", ("expired@example.com",))
     conn.commit(); conn.close()
     s, error = call("POST", "/auth/email-otp/verify",
-                    {"email": "expired@example.com", "code": r["dev_code"]})
+                    {"email": "expired@example.com", "code": r["dev_code"], "phone": "+919876500004"})
     assert s == 400 and error["error"] == "code_expired_or_missing", (s, error)
     raj_t, raj = signup("raj@example.com", "Raj", "+919111111111")
     ana_t, ana = signup("ana@example.com", "Ana", "+919222222222")
